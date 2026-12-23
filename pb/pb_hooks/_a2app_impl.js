@@ -30,22 +30,33 @@
  * audit log) lives in `_a2app_*` collections this file creates at boot. They are
  * underscore-prefixed, so describe never publishes them as entities.
  *
+ * Agent sign-in (an agent asks, a person approves, the agent then acts as that
+ * person) lives in `_a2app_agents.js`; this file gives such a grant its
+ * standing (`actAsOperator` → `actAsAccount`) and keeps the owner's queue to
+ * the owner's agent.
+ *
+ * MAINTAINED IN THE MARKETPLACE. This adapter began as a copy of the Agent App
+ * Framework's PocketBase blueprint, but the copy it came from was never
+ * committed upstream, and the framework's adapter has since taken a different
+ * design. Change it here; `scripts/sync-upstream.mjs` no longer overwrites it.
+ *
  * Runtime: PocketBase JSVM (goja) on the 0.39 hook API. Every hook handler is a
  * one-liner in `_a2app.pb.js` that require()s this module — handlers cannot see
  * file scope (PocketBase runs each in an isolated VM).
  */
 
-var ADAPTER_VERSION = "0.2.0";
+var ADAPTER_VERSION = "0.2.1";
 var PROTOCOL_VERSION = "0.1";
 
 var TASK_TIMEOUT_MS = 60000;
 var TASK_MAX_DELIVERIES = 5;
-var APPROVAL_TTL_MS = 10 * 60 * 1000;
 var IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 var EVENT_RETENTION = 5000;
 var AUDIT_RETENTION = 5000;
 var VIEWER_TTL_MS = 60000;
 var REFERENCE_SCAN_LIMIT = 10;
+
+var ACCOUNT_URL = "/_a2app/account";
 
 var C_KV = "_a2app_kv";
 var C_TASKS = "_a2app_tasks";
@@ -90,6 +101,10 @@ function fileKey(rel) {
  * authMode), operations.json, events.json, and the local credential. Read from
  * disk and cached in the app store keyed by each file's size and mtime, so an
  * edit is picked up on the next request (dev) without re-parsing on every call.
+ *
+ * The object returned is the cached one, SHARED by every request (see "THE
+ * SHARED STORE" below): read it, never change it (no assignment, push, sort or
+ * delete on it or anything inside it). Copy first if a caller needs to change it.
  */
 function decl() {
   var key = [fileKey("manifest.json"), fileKey("operations.json"), fileKey("events.json"), fileKey(".agent-token"), fileKey(".superuser")].join("|");
@@ -330,6 +345,11 @@ function describeDeps(d, binding) {
     conventions: function () {
       return conventionsOf(d);
     },
+    // The app's manual, read fresh: an edit to it is what the next agent reads.
+    manual: function () {
+      var text = readText("AGENT_APP.md");
+      return text !== null && String(text).trim() !== "" ? String(text) : null;
+    },
   };
 }
 
@@ -339,6 +359,7 @@ function conventionsOf(d) {
     labels: "Resolve a label to an id by a filtered read on the entity's label field; on multi-match, ask or fail — never pick.",
     dates: "Relative words (\"tomorrow\") are rejected by the app; resolve them to ISO 8601 client-side.",
     honesty: "If the app cannot express what was asked, say so instead of approximating into a wrong field.",
+    many: "Any operation runs for many in one call: pass `items`, a list of that operation's arguments (CLI: --items '[{...},{...}]'); other arguments apply to every item. Every item is checked before any runs.",
   };
   var keys = Object.keys(d.conventions || {});
   for (var i = 0; i < keys.length; i++) out[keys[i]] = d.conventions[keys[i]];
@@ -480,9 +501,13 @@ function ownOrigins(e) {
  * The app's own View. A browser marks every request it makes: `Origin` on
  * writes, and `Sec-Fetch-Site` on everything, including the same-origin GETs
  * that carry no Origin. A program (the CLI, an agent's HTTP client) sends
- * neither, so it is never mistaken for the View.
+ * neither, so it is never mistaken for the View. A request that carries an
+ * agent credential is that agent's, whatever else it sends: the View never
+ * sends one, and an agent that added the View's marks would otherwise leave
+ * its scopes behind.
  */
 function isView(e) {
+  if (presentedToken(e) !== "") return false;
   var origin = headerOf(e, "Origin");
   if (origin !== "") return ownOrigins(e).indexOf(origin) >= 0;
   return headerOf(e, "Sec-Fetch-Site") === "same-origin";
@@ -644,32 +669,59 @@ function kvDelete(kind, key) {
 /**
  * The credential behind a token. The local grant comes from the app's
  * `.agent-token` (minted by `agent-app scaffold`/`import`): full scopes, as the
- * owner. A host may add narrower grants with `putGrant`; they are stored by the
- * SHA-256 of their token, never the token itself.
+ * owner. Other grants are stored by the SHA-256 of their token, never the token
+ * itself: an agent a person approved through agent sign-in
+ * (`_a2app_agents.js`) has that person's account as its principal
+ * (`principalCollection` names the account's auth collection) and expires.
  */
 function grantByToken(d, token) {
   if (!token) return null;
-  // A grant a host registered for this token wins: it names the credential.
+  // A grant registered for this token wins: it names the credential.
   var hit = kvGet("grant", $security.sha256(token));
   if (hit && hit.value) {
     var g = hit.value;
-    return { credentialId: g.credentialId, agentName: g.agentName || null, principal: g.principal || "owner", scopes: Array.isArray(g.scopes) ? Array.from(g.scopes) : [] };
+    return {
+      credentialId: g.credentialId,
+      agentName: g.agentName || null,
+      principal: g.principal || "owner",
+      principalCollection: g.principalCollection || null,
+      scopes: Array.isArray(g.scopes) ? Array.from(g.scopes) : [],
+      viaSignIn: g.viaSignIn === true,
+      createdAt: g.createdAt || null,
+      expiresAt: g.expiresAt || null,
+    };
   }
   if (d.localToken !== "" && $security.equal(token, d.localToken)) {
-    return { credentialId: "cred_local", agentName: null, principal: "owner", scopes: ["*"] };
+    return { credentialId: "cred_local", agentName: null, principal: "owner", principalCollection: null, scopes: ["*"], viaSignIn: false, createdAt: null, expiresAt: null };
   }
   return null;
+}
+
+/** An agent acting for one of the app's accounts, not for the owner. */
+function isAccountGrant(grant) {
+  return !!grant && grant.principal !== "owner" && typeof grant.principalCollection === "string" && grant.principalCollection !== "";
 }
 
 function putGrant(grant) {
   if (!grant || typeof grant.token !== "string" || grant.token === "") throw new Error("putGrant: a token is required");
   ensureState($app);
-  kvPut("grant", $security.sha256(grant.token), {
-    credentialId: String(grant.credentialId || "cred_" + $security.sha256(grant.token).slice(0, 8)),
-    agentName: grant.agentName ? String(grant.agentName) : null,
-    principal: String(grant.principal || "owner"),
-    scopes: Array.isArray(grant.scopes) ? grant.scopes.map(String) : ["*"],
-  });
+  var expires = grant.expiresAt ? Date.parse(grant.expiresAt) : NaN;
+  kvPut(
+    "grant",
+    $security.sha256(grant.token),
+    {
+      credentialId: String(grant.credentialId || "cred_" + $security.sha256(grant.token).slice(0, 8)),
+      agentName: grant.agentName ? String(grant.agentName) : null,
+      principal: String(grant.principal || "owner"),
+      principalCollection: grant.principalCollection ? String(grant.principalCollection) : null,
+      principalName: grant.principalName ? String(grant.principalName).slice(0, 120) : null,
+      scopes: Array.isArray(grant.scopes) ? grant.scopes.map(String) : ["*"],
+      viaSignIn: grant.viaSignIn === true,
+      createdAt: grant.createdAt ? String(grant.createdAt) : nowIso(),
+      expiresAt: isNaN(expires) ? null : new Date(expires).toISOString(),
+    },
+    isNaN(expires) ? 0 : Math.max(1, expires - Date.now()),
+  );
 }
 
 function presentedToken(e) {
@@ -699,19 +751,40 @@ function writeAudit(ctx, target, recordId, outcome, code) {
 
 /* ---- data version + viewers ---- */
 
+/*
+ * THE SHARED STORE. $app.store() is one store for every request and cron job,
+ * each on its own goroutine. An object saved in it becomes ONE Go map that all
+ * of them share: editing what get() returned (obj[k] = v, delete, push, a nested
+ * obj.a[k] = v), or reading it while another request edits it, kills the whole
+ * process with Go's "fatal error: concurrent map writes" — anyone can trigger
+ * that with a burst of parallel requests (a hosted app went down this way twice
+ * on 2026-12-11). So in this toolkit everything read from the store is
+ * read-only, and every change goes through setFunc(key, fn), which runs fn
+ * under the store's lock and stores what fn returns:
+ *   - never call $app.store() inside fn (the lock is not re-entrant: deadlock);
+ *   - never modify `old`: build and return a new value;
+ *   - keep fn short, and unable to throw.
+ * tests/concurrency-smoke.mjs (in the toolkit) checks this under load.
+ */
+
+// Viewers remembered at once: an id is only kept for VIEWER_TTL_MS, and the map
+// is copied on every visit, so a flood of made-up ids must not grow it forever.
+var MAX_VIEWERS = 1000;
+// Callers the rate limiter counts per window (its map is copied on every call).
+// A caller beyond that passes uncounted: the limiter slows well-behaved clients,
+// it is no security boundary (a caller picks its own token or Origin).
+var RATE_MAX_CALLERS = 1000;
+
 function bootMark() {
-  var store = $app.store();
-  var mark = store.get("a2app.boot");
-  if (!mark) {
-    mark = Date.now().toString(36);
-    store.set("a2app.boot", mark);
-  }
-  return mark;
+  return $app.store().getOrSet("a2app.boot", function () {
+    return Date.now().toString(36);
+  });
 }
 
 function markDataChanged() {
-  var store = $app.store();
-  store.set("a2app.writes", (Number(store.get("a2app.writes")) || 0) + 1);
+  $app.store().setFunc("a2app.writes", function (old) {
+    return (Number(old) || 0) + 1;
+  });
 }
 
 function dataVersion() {
@@ -722,30 +795,34 @@ function noteViewer(e) {
   var q = queryOf(e);
   var id = headerOf(e, "X-A2App-Viewer") || String(q["viewer"] || "");
   if (id === "" || id.length > 64) return;
-  var store = $app.store();
-  var viewers = store.get("a2app.viewers") || {};
-  if (headerOf(e, "X-A2App-Viewer-Leaving") !== "" || q["leaving"] !== undefined) {
-    delete viewers[id];
-  } else {
-    viewers[id] = Date.now();
-  }
-  store.set("a2app.viewers", viewers);
+  var leaving = headerOf(e, "X-A2App-Viewer-Leaving") !== "" || q["leaving"] !== undefined;
+  var now = Date.now();
+  var cutoff = now - VIEWER_TTL_MS;
+  $app.store().setFunc("a2app.viewers", function (old) {
+    var next = {};
+    var size = 0;
+    var keys = old ? Object.keys(old) : [];
+    for (var i = 0; i < keys.length; i++) {
+      var seen = Number(old[keys[i]]) || 0;
+      if (keys[i] !== id && seen >= cutoff) {
+        next[keys[i]] = seen;
+        size++;
+      }
+    }
+    if (!leaving && size < MAX_VIEWERS) next[id] = now;
+    return next;
+  });
 }
 
 function countViewers() {
-  var store = $app.store();
-  var viewers = store.get("a2app.viewers") || {};
+  // Read-only: noteViewer drops expired ids and replaces the map whole.
+  var viewers = $app.store().get("a2app.viewers") || {};
   var cutoff = Date.now() - VIEWER_TTL_MS;
   var live = 0;
-  var kept = {};
   var keys = Object.keys(viewers);
   for (var i = 0; i < keys.length; i++) {
-    if (viewers[keys[i]] >= cutoff) {
-      kept[keys[i]] = viewers[keys[i]];
-      live++;
-    }
+    if ((Number(viewers[keys[i]]) || 0) >= cutoff) live++;
   }
-  store.set("a2app.viewers", kept);
   return live;
 }
 
@@ -757,16 +834,33 @@ function rateGate(e, cls) {
   var token = presentedToken(e);
   var origin = headerOf(e, "Origin");
   var caller = token ? "t:" + $security.sha256(token).slice(0, 16) : origin ? "o:" + origin : "anon";
-  var store = $app.store();
-  var key = "a2app.rate." + cls;
   var now = Date.now();
-  var state = store.get(key);
-  if (!state || now - state.window >= limits.windowMs) state = { window: now, counts: {} };
-  var used = (Number(state.counts[caller]) || 0) + 1;
-  state.counts[caller] = used;
-  store.set(key, state);
+  var windowMs = limits.windowMs;
+  var used = 0;
+  var windowStart = now;
+  $app.store().setFunc("a2app.rate." + cls, function (old) {
+    var fresh = !old || !(now - Number(old.window) < windowMs);
+    var counts = {};
+    var size = 0;
+    if (!fresh) {
+      var prev = old.counts || {};
+      var keys = Object.keys(prev);
+      for (var i = 0; i < keys.length; i++) {
+        counts[keys[i]] = Number(prev[keys[i]]) || 0;
+        size++;
+      }
+    }
+    windowStart = fresh ? now : Number(old.window);
+    if (counts[caller] === undefined && size >= RATE_MAX_CALLERS) {
+      used = 1; // full: this caller passes uncounted (see RATE_MAX_CALLERS)
+    } else {
+      used = (counts[caller] || 0) + 1;
+      counts[caller] = used;
+    }
+    return { window: windowStart, counts: counts };
+  });
   if (used <= limit) return null;
-  var retry = Math.max(1, Math.ceil((state.window + limits.windowMs - now) / 1000));
+  var retry = Math.max(1, Math.ceil((windowStart + windowMs - now) / 1000));
   writeAudit({ credentialId: caller, agentName: null, principal: null }, "rate:" + cls, null, "rejected", "rate_limited");
   return err(429, "rate_limited", "Rate limit exceeded (" + limit + " per window). Slow down and retry.", { retryAfterSeconds: retry });
 }
@@ -785,6 +879,10 @@ function identityDoc(d) {
     dataVersion: dataVersion(),
     serverNow: nowIso(),
     serverTzOffsetMinutes: -new Date().getTimezoneOffset(),
+    authMode: d.authMode,
+    // Where a person approves an agent's sign-in and sees their agents
+    // (`_a2app_agents.js`).
+    accountUrl: ACCOUNT_URL,
   };
   var env = "";
   try {
@@ -799,6 +897,18 @@ function identityDoc(d) {
 }
 
 function schemaVersion(core, d, binding) {
+  // Kept until its inputs change, not rebuilt on every request (marketplace
+  // patch, toolkits/blueprint-pocketbase-kit/scripts/sync-upstream.mjs). The
+  // fingerprint hashes every operation and field one character at a time in
+  // the hooks VM: about a second for an app with HR OS's 465 operations, on
+  // every GET /api/_a2app, where the framework CLI's identity check gives up
+  // after 1.5 s and reports the app "unreachable". Its inputs are the
+  // declarations (d.key: manifest, operations and events files) and the
+  // collections, so the key is both; the value is unchanged.
+  var key = d.key + "|" + collectionsKey();
+  var store = $app.store();
+  var cached = store.get("a2app.schemaVersion");
+  if (cached && cached.key === key) return cached.value;
   var defs = binding.entities();
   var prints = {};
   var names = Object.keys(defs);
@@ -807,7 +917,27 @@ function schemaVersion(core, d, binding) {
     prints[names[i]] = { fields: def.fields, module: def.module };
     if (def.auth) prints[names[i]].auth = true;
   }
-  return core.schemaFingerprint(prints, d.operations);
+  var value = core.schemaFingerprint(prints, d.operations);
+  store.set("a2app.schemaVersion", { key: key, value: value });
+  return value;
+}
+
+// Every collection's id, name and last change. All of them, not only the
+// declared entities: a relation field carries its target's NAME, so renaming
+// another collection changes this app's fingerprint too.
+function collectionsKey() {
+  var parts = [];
+  try {
+    var cols = $app.findAllCollections();
+    for (var i = 0; i < cols.length; i++) {
+      parts.push(cols[i].id + ":" + cols[i].name + ":" + String(cols[i].updated));
+    }
+  } catch (_e) {
+    // Unknown schema: a key that never matches, so nothing stale is served.
+    return "?" + String(Date.now());
+  }
+  parts.sort();
+  return parts.join(",");
 }
 
 /**
@@ -877,7 +1007,13 @@ function authorize(e, d, binding, opts) {
   var core = C();
   if (isForeignOrigin(e)) return { reply: err(403, "forbidden_origin", "Refused: request Origin is not this app's own.") };
   if (isView(e)) return { ctx: { credentialId: "ui", agentName: null, principal: "owner" } };
-  var grant = grantByToken(d, presentedToken(e));
+  var presented = presentedToken(e);
+  var grant = grantByToken(d, presented);
+  if (!grant && presented !== "") {
+    // Unknown, revoked or expired (a grant's row lapses with it): told so,
+    // rather than served as an anonymous caller (spec §9).
+    return { reply: err(401, "credential_invalid", "This agent credential is unknown, revoked or expired. Sign in again.") };
+  }
   if (!grant) {
     var pb = pbPrincipal(e);
     if (pb) return { ctx: pb };
@@ -952,13 +1088,22 @@ function reachAsScopes(access, binding, d) {
 }
 
 /**
- * Act as the app's superuser for a request carrying a valid agent credential, so
- * PocketBase's collection rules treat the agent as the app's operator — the same
- * standing an agent has always had on these apps.
+ * Give a request carrying a valid agent credential its standing in PocketBase.
+ * The owner's credential (`.agent-token`, or a grant for "owner") acts as the
+ * app's superuser, so PocketBase's collection rules treat the agent as the app's
+ * operator — the standing an agent has always had on these apps. An agent a
+ * person approved acts as THAT ACCOUNT, never as the superuser: `e.auth` becomes
+ * the person's record, so the app's own rules, roles and member gates decide.
+ * Returns null, or a refusal the caller must send.
  */
 function actAsOperator(e, d) {
+  var grant = grantByToken(d, presentedToken(e));
+  if (isAccountGrant(grant)) return actAsAccount(e, grant);
+  // The owner's agent from sign-in stands where the View that approved it
+  // does: PocketBase's rules as they apply to the View, never the superuser.
+  if (grant && grant.viaSignIn) return null;
   try {
-    if (e.auth) return;
+    if (e.auth) return null;
     var su = null;
     if (d.superuserEmail !== "") {
       try {
@@ -975,6 +1120,88 @@ function actAsOperator(e, d) {
   } catch (_e) {
     /* no superuser: PocketBase's rules apply as for any caller */
   }
+  return null;
+}
+
+/** `actAsOperator` for an agent a person approved: the request becomes that
+ *  person's. A deleted account stops its agents; a request that also carries
+ *  someone else's sign-in is refused rather than guessed. */
+function actAsAccount(e, grant) {
+  var account = null;
+  try {
+    account = $app.findRecordById(grant.principalCollection, grant.principal);
+  } catch (_e) {
+    account = null;
+  }
+  if (!account) return err(401, "principal_inactive", "The account this agent acts for no longer exists. Sign in again.");
+  var current = null;
+  try {
+    current = e.auth || null;
+  } catch (_e) {
+    current = null;
+  }
+  if (current && !(current.id === account.id && current.collection().name === account.collection().name)) {
+    return err(403, "forbidden", "This request carries an agent credential and someone else's sign-in. Send one or the other.");
+  }
+  e.auth = account;
+  return null;
+}
+
+/** The owner's whole credential: `.agent-token`, or a grant for the owner
+ *  with every scope. It keeps the standing agents have always had here. A
+ *  grant from agent sign-in never does, even the owner's: its approver may be
+ *  no more than the app's View (any caller that can reach a single-user app),
+ *  and the protocol's "*" is the app's scopes, not PocketBase's superuser. */
+function isFullOwnerGrant(grant) {
+  return !!grant && !isAccountGrant(grant) && !grant.viaSignIn && grant.scopes.indexOf("*") >= 0;
+}
+
+var SYSTEM_API = /^\/api\/(settings|logs|backups|crons|batch|collections)(\/|$)/;
+
+/** Where any other grant — an agent acting for a person, or a narrowed grant
+ *  for the owner — may go beyond the protocol's own routes (which check their
+ *  scopes themselves). Realtime is for people. PocketBase's own system and
+ *  account routes (settings, logs, backups, refresh, password, email, OTP,
+ *  impersonation, batch) would turn a scoped agent into its principal. A
+ *  change through the app's own routes needs full access ("*"), since those
+ *  routes name no scope. */
+function limitedGrantRefusal(e, d, grant, path) {
+  var core = C();
+  var method = methodOf(e);
+  if (path === "/api/_a2app" || path.indexOf("/api/_a2app/") === 0) return null;
+  if (path === "/api/realtime" || path.indexOf("/api/realtime/") === 0) {
+    return err(403, core.ERROR_CODES.INSUFFICIENT_SCOPE, "Realtime is for signed-in people: an agent reads records through the records API, where its scopes apply.");
+  }
+  if (SYSTEM_API.test(path)) {
+    return err(403, core.ERROR_CODES.INSUFFICIENT_SCOPE, "This agent cannot use PocketBase's own system, account or batch routes; it reads and writes through the records API and the app's operations.");
+  }
+  var binding = makeBinding(d);
+  var held = expandScopes(grant, binding, d);
+  if (path === "/api/files/token") {
+    // A file token opens files in every collection, sent without this
+    // credential: only a grant that may read every entity gets one.
+    var entities = Object.keys(binding.entities());
+    for (var i = 0; i < entities.length; i++) {
+      if (held.indexOf("data:" + entities[i] + ":read") < 0) {
+        return err(403, core.ERROR_CODES.INSUFFICIENT_SCOPE, "A file token would reach files beyond this credential's scopes; fetch each file with the credential instead.", { required: "data:" + entities[i] + ":read" });
+      }
+    }
+    return null;
+  }
+  var file = /^\/api\/files\/([^\/]+)\//.exec(path);
+  if (file) {
+    var col = collectionOr(decodeURIComponent(file[1]));
+    var scope = "data:" + (col ? col.name : decodeURIComponent(file[1])) + ":read";
+    if (held.indexOf(scope) < 0) {
+      return err(403, core.ERROR_CODES.INSUFFICIENT_SCOPE, "This credential does not hold " + scope + ".", { required: scope });
+    }
+    return null;
+  }
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return null;
+  if (grant.scopes.indexOf("*") < 0) {
+    return err(403, core.ERROR_CODES.INSUFFICIENT_SCOPE, "This agent may only read, or use the app's declared operations it was given. Ask the person to approve changes.", { required: "*" });
+  }
+  return null;
 }
 
 /* =============================================================== middleware */
@@ -1019,11 +1246,17 @@ function middleware(e) {
   }
 
   // A credentialled agent call to any other path (the app's own routes, files,
-  // realtime) acts as the app's operator, as it does on the protocol paths.
+  // realtime) acts as the app's operator, as it does on the protocol paths; an
+  // agent a person approved acts as that person, within what it was given.
   var token = presentedToken(e);
   if (token !== "") {
     var d2 = decl();
-    if (grantByToken(d2, token)) actAsOperator(e, d2);
+    var grant = grantByToken(d2, token);
+    if (grant) {
+      var refused = isFullOwnerGrant(grant) ? null : limitedGrantRefusal(e, d2, grant, path);
+      if (!refused) refused = actAsOperator(e, d2);
+      if (refused) return send(e, refused);
+    }
   }
   return e.next();
 }
@@ -1051,7 +1284,10 @@ function recordsChain(e, entity, recordId) {
   if (method === "GET" || method === "HEAD") {
     var r = authorize(e, d, binding, { scope: "data:" + entity + ":read", isWrite: false });
     if (r.reply) return send(e, r.reply);
-    if (grantByToken(d, presentedToken(e))) actAsOperator(e, d);
+    if (grantByToken(d, presentedToken(e))) {
+      var readRefused = actAsOperator(e, d);
+      if (readRefused) return send(e, readRefused);
+    }
     if (recordId !== null) {
       // PocketBase's own 404 carries no machine code.
       try {
@@ -1069,7 +1305,17 @@ function recordsChain(e, entity, recordId) {
     return send(e, authz.reply);
   }
   var ctx = authz.ctx;
-  if (grantByToken(d, presentedToken(e))) actAsOperator(e, d);
+  var writer = grantByToken(d, presentedToken(e));
+  if (writer) {
+    // An agent acting for a person never changes accounts: a password or email
+    // it could set would hand it the person's whole sign-in.
+    if (isAccountGrant(writer) && def.auth) {
+      writeAudit(ctx, "data:" + entity, recordId, "rejected", core.ERROR_CODES.INSUFFICIENT_SCOPE);
+      return send(e, err(403, core.ERROR_CODES.INSUFFICIENT_SCOPE, "An agent cannot change accounts; the person does that in the app."));
+    }
+    var writeRefused = actAsOperator(e, d);
+    if (writeRefused) return send(e, writeRefused);
+  }
 
   if (method === "DELETE") {
     if (recordId === null) return send(e, err(400, "usage", "DELETE requires a record id."));
@@ -1206,9 +1452,16 @@ function deleteHook(e) {
   }
   if (!stash) return e.next();
   var id = e.record.id;
-  e.app.delete(e.record);
-  writeAudit(stash.ctx, "data:" + stash.entity, id, "ok");
-  return e.json(200, { a2app: true, ok: true, deleted: id });
+  // The delete goes on down PocketBase's own chain, so the app's own delete
+  // hooks (its guards) run for an agent exactly as they do for a person.
+  try {
+    var out = e.next();
+    writeAudit(stash.ctx, "data:" + stash.entity, id, "ok");
+    return out;
+  } catch (thrown) {
+    writeAudit(stash.ctx, "data:" + stash.entity, id, "rejected", "refused");
+    throw thrown;
+  }
 }
 
 /* =============================================================== operations */
@@ -1230,8 +1483,73 @@ function paramFields(op) {
 }
 
 /**
+ * The calls one request makes: the arguments as given, or, when the operation
+ * does not declare its own `items` and the caller passed a list there, one set of
+ * arguments per item, each over the call's other arguments. Any operation runs
+ * for many in one call this way, with no code of the app's.
+ */
+function callsOf(op, args) {
+  var params = op.params || {};
+  if (Object.prototype.hasOwnProperty.call(params, "items") || !Object.prototype.hasOwnProperty.call(args, "items")) {
+    return { calls: [args], batch: false };
+  }
+  var list = args.items;
+  var ok = Array.isArray(list) && list.length > 0;
+  for (var i = 0; ok && i < list.length; i++) ok = list[i] !== null && typeof list[i] === "object" && !Array.isArray(list[i]);
+  if (!ok) {
+    return {
+      reply: err(400, C().ERROR_CODES.INVALID_STRING, "`items` is a non-empty list of argument objects, one per call: [{...}, {...}].", {
+        field: "items",
+        expected: "a list of objects",
+      }),
+    };
+  }
+  var shared = {};
+  for (var k in args) if (Object.prototype.hasOwnProperty.call(args, k) && k !== "items") shared[k] = args[k];
+  var calls = [];
+  for (var j = 0; j < list.length; j++) {
+    var one = {};
+    for (var s in shared) one[s] = shared[s];
+    for (var m in list[j]) if (Object.prototype.hasOwnProperty.call(list[j], m)) one[m] = list[j][m];
+    calls.push(one);
+  }
+  return { calls: calls, batch: true };
+}
+
+/** Every violation of every call, each naming its item; null when all pass. */
+function guardCalls(op, calls, batch) {
+  var core = C();
+  var all = [];
+  for (var i = 0; i < calls.length; i++) {
+    var v = core.validate(paramFields(op), calls[i], { requireRequired: true });
+    for (var j = 0; j < v.length; j++) {
+      if (batch) v[j].item = i;
+      all.push(v[j]);
+    }
+  }
+  if (all.length === 0) return null;
+  var reply = guardEnvelope(all, nowIso());
+  if (batch) {
+    reply.json.item = all[0].item;
+    reply.json.message = "Item " + all[0].item + ": " + reply.json.message;
+    reply.json.violations = all.map(function (x) {
+      return { item: x.item, code: x.code, field: x.field, expected: x.expected, got: x.got };
+    });
+  }
+  return reply;
+}
+
+/** An issued agent credential: its destructive calls wait for a person. The
+ *  app's own token (the host's tools, acting for the person), the app's View
+ *  and a signed-in person act themselves, and run. */
+function isAgentGrant(grant) {
+  return !!grant && grant.credentialId !== "cred_local";
+}
+
+/**
  * Everything before the work: rate, credential + scope, the argument guard,
- * idempotency, approval. Returns `{ reply }` to refuse, or `{ state }`.
+ * idempotency, and a person's approval for an agent's destructive call. Returns
+ * `{ reply }` to refuse, or `{ state }`.
  */
 function preflight(e, d, op) {
   var core = C();
@@ -1242,14 +1560,32 @@ function preflight(e, d, op) {
   if (authz.reply) return { reply: authz.reply };
   var ctx = authz.ctx;
   var args = bodyOf(e);
+  var grant = grantByToken(d, presentedToken(e));
 
-  var violations = core.validate(paramFields(op), args, { requireRequired: true });
-  if (violations.length) {
-    writeAudit(ctx, "op:" + op.name, null, "rejected", violations[0].code);
-    return { reply: guardEnvelope(violations, nowIso()) };
+  // A person approved this call: it runs now, as the agent that asked, with the
+  // arguments the person saw. Only the app itself sends this (approvals()).
+  var approvedId = headerOf(e, "X-A2App-Run-Approved");
+  var approved = null;
+  if (approvedId !== "") {
+    if (!grant || grant.credentialId !== "cred_local") return { reply: err(403, "not_a_person", "Only the app runs an approved call.") };
+    var held = kvGet("approval", approvedId);
+    approved = held ? held.value : null;
+    if (!approved || approved.status !== "running" || approved.operation !== op.name) {
+      return { reply: err(409, core.ERROR_CODES.APPROVAL_DECIDED, "This approval is not waiting to run.") };
+    }
+    args = approved.args || {};
+    ctx = { credentialId: approved.credentialId, agentName: approved.agentName, principal: approved.principal };
   }
 
-  var idemKey = headerOf(e, "Idempotency-Key");
+  var made = callsOf(op, args);
+  if (made.reply) return { reply: made.reply };
+  var refused = guardCalls(op, made.calls, made.batch);
+  if (refused) {
+    writeAudit(ctx, "op:" + op.name, null, "rejected", refused.json.code);
+    return { reply: refused };
+  }
+
+  var idemKey = approved ? "" : headerOf(e, "Idempotency-Key");
   if (idemKey !== "") {
     var prior = kvGet("idem", "op:" + op.name + "|" + idemKey);
     if (prior && prior.value) {
@@ -1257,21 +1593,272 @@ function preflight(e, d, op) {
     }
   }
 
-  if (op.destructive) {
-    var key = core.approvalKey(op.name, args);
-    var provided = headerOf(e, "X-A2App-Approval") || headerOf(e, "X-LUI-Approval");
-    if (provided === "") {
-      kvPut("approval", key, { operation: op.name }, APPROVAL_TTL_MS);
-      return { reply: err(428, core.ERROR_CODES.APPROVAL_REQUIRED, 'Operation "' + op.name + '" is destructive and requires approval.', { approvalKey: key }) };
-    }
-    var issued = provided === key ? kvGet("approval", key) : null;
-    if (!issued) {
-      return { reply: err(428, core.ERROR_CODES.APPROVAL_REQUIRED, "Approval key does not match this exact call (or has expired).", { approvalKey: key }) };
-    }
-    kvDelete("approval", key);
+  if (op.destructive && approved === null && isAgentGrant(grant)) {
+    return { reply: viaApproval(e, op, args, ctx, grant) };
   }
-  if (grantByToken(d, presentedToken(e))) actAsOperator(e, d);
-  return { state: { name: op.name, args: args, ctx: ctx, idemKey: idemKey, readOnly: op.readOnly === true } };
+  var standing = null;
+  if (approved && approved.principalCollection) standing = actAsAccount(e, approved);
+  else if (grant) standing = actAsOperator(e, d);
+  if (standing) return { reply: standing };
+  return {
+    state: {
+      name: op.name,
+      args: args,
+      calls: made.calls,
+      batch: made.batch,
+      ctx: ctx,
+      idemKey: idemKey,
+      readOnly: op.readOnly === true,
+    },
+  };
+}
+
+/* ================================================================ approvals */
+
+var APPROVAL_PENDING_MS = 24 * 60 * 60 * 1000;
+var APPROVAL_KEPT_MS = 24 * 60 * 60 * 1000;
+
+/** Where this app is reached, for a link handed to a person. */
+function originOf(e) {
+  var pub = $os.getenv("A2APP_PUBLIC_URL");
+  if (pub) {
+    var m = /^(https?:\/\/[^/]+)/.exec(String(pub));
+    if (m) return m[1];
+  }
+  return "http://" + hostOf(e);
+}
+
+function approvalUrl(e, id) {
+  return originOf(e) + ACCOUNT_URL + "#approval=" + encodeURIComponent(id);
+}
+
+/** Every approval request still kept. */
+function approvalRows() {
+  var out = [];
+  try {
+    var rows = $app.findRecordsByFilter(C_KV, "kind = 'approval'", "", 1000, 0);
+    for (var i = 0; i < rows.length; i++) {
+      var exp = rows[i].getFloat("expires");
+      if (exp > 0 && exp < Date.now()) continue;
+      var v = JSON.parse(rows[i].getString("value") || "null");
+      if (v && v.id) out.push(v);
+    }
+  } catch (_e) {
+    /* no state collection yet: nothing kept */
+  }
+  // Newest first, as a person reads a list of what waits for them.
+  out.sort(function (x, y) {
+    return String(y.createdAt).localeCompare(String(x.createdAt));
+  });
+  return out;
+}
+
+function saveApproval(row) {
+  var keep = row.status === "pending" ? Date.parse(row.expiresAt) - Date.now() : APPROVAL_KEPT_MS;
+  kvPut("approval", row.id, row, Math.max(1, keep));
+}
+
+/**
+ * An agent's destructive call: collect what a person decided, or open (or find)
+ * the request they decide. The reference adapter's `viaApproval`, on this
+ * adapter's state.
+ */
+function viaApproval(e, op, args, ctx, grant) {
+  var core = C();
+  ensureState($app);
+  var call = core.callFingerprint(op.name, args);
+  var rows = approvalRows();
+  var open = null;
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    if (!r.collected && r.call === call && r.credentialId === ctx.credentialId && r.principal === ctx.principal) open = r;
+  }
+  if (open && open.status !== "pending" && open.status !== "changed" && open.status !== "running") {
+    open.collected = true;
+    saveApproval(open);
+    var approval = core.approvalWire(open, approvalUrl(e, open.id));
+    if (open.status === "done") {
+      var body = { a2app: true, ok: true, operation: op.name, approval: approval };
+      if (Object.prototype.hasOwnProperty.call(args, "items") && Array.isArray(open.result)) body.results = open.result;
+      else body.result = open.result;
+      return reply(200, body);
+    }
+    if (open.status === "declined") {
+      return err(403, core.ERROR_CODES.APPROVAL_DECLINED, (open.decidedBy || "A person") + ' declined "' + op.name + '". It did not run.', {
+        operation: op.name,
+        approval: approval,
+      });
+    }
+    var failure = open.error || { status: 500, code: "operation_failed", message: '"' + op.name + '" failed.' };
+    var extra = {};
+    var fx = failure.extra || {};
+    for (var fk in fx) extra[fk] = fx[fk];
+    extra.operation = op.name;
+    extra.approval = approval;
+    return err(failure.status, failure.code, failure.message, extra);
+  }
+  if (open && open.status === "running") {
+    return err(409, "approval_running", '"' + op.name + '" was approved and is running now. Make the same call again in a moment for its result.', {
+      operation: op.name,
+    });
+  }
+  if (open && open.status === "changed") {
+    open.collected = true;
+    saveApproval(open);
+    open = null;
+  }
+  var row = open;
+  if (row === null) {
+    var now = Date.now();
+    row = {
+      id: "apr_" + $security.randomStringWithAlphabet(24, "0123456789abcdef"),
+      operation: op.name,
+      args: args,
+      call: call,
+      credentialId: ctx.credentialId,
+      principal: ctx.principal,
+      principalCollection: grant && grant.principalCollection ? grant.principalCollection : null,
+      agentName: ctx.agentName || null,
+      role: "owner",
+      preview: null,
+      status: "pending",
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + APPROVAL_PENDING_MS).toISOString(),
+      decidedAt: null,
+      decidedBy: null,
+      collected: false,
+    };
+    saveApproval(row);
+    writeAudit(ctx, "op:" + op.name, null, "rejected", core.ERROR_CODES.APPROVAL_REQUIRED);
+  }
+  var url = approvalUrl(e, row.id);
+  return err(428, core.ERROR_CODES.APPROVAL_REQUIRED, core.approvalMessage(op.name, url), {
+    operation: op.name,
+    approval: { id: row.id, status: row.status, url: url, expiresAt: row.expiresAt },
+  });
+}
+
+/** A credential by id, still good, or null. */
+function grantById(d, credentialId) {
+  if (credentialId === "cred_local") return d.localToken !== "" ? { credentialId: "cred_local" } : null;
+  try {
+    var rows = $app.findRecordsByFilter(C_KV, "kind = 'grant'", "", 1000, 0);
+    for (var i = 0; i < rows.length; i++) {
+      var exp = rows[i].getFloat("expires");
+      if (exp > 0 && exp < Date.now()) continue;
+      var v = JSON.parse(rows[i].getString("value") || "null");
+      if (v && v.credentialId === credentialId) return v;
+    }
+  } catch (_e) {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Approval requests (spec/v0_2/approvals.md).
+ *
+ *   GET  /api/_a2app/approvals            a person: every request; an agent: its own
+ *   GET  /api/_a2app/approvals/{id}       one request
+ *   POST /api/_a2app/approvals/{id}       a person decides: {"approve": true|false}
+ *
+ * Approving runs the call through the app's own route for the operation, as the
+ * agent that asked, with the arguments the person was shown: the adapter sends
+ * that request to itself, marked with the request's id, and keeps its answer.
+ */
+function approvals(e, id) {
+  var core = C();
+  var d = decl();
+  var binding = makeBinding(d);
+  var limited = rateGate(e, "ops");
+  if (limited) return send(e, limited);
+  var method = methodOf(e);
+  var authz = authorize(e, d, binding, { scope: null, isWrite: method !== "GET" });
+  if (authz.reply) return send(e, authz.reply);
+  var ctx = authz.ctx;
+  if (ctx.credentialId === "anonymous") {
+    return send(e, err(401, core.ERROR_CODES.AGENT_TOKEN_REQUIRED, "Approvals are decided by a person, signed in to the app."));
+  }
+  var grant = grantByToken(d, presentedToken(e));
+  var agent = isAgentGrant(grant);
+  var owner = !agent && ctx.principal === "owner";
+  var sees = function (row) {
+    return agent ? row.credentialId === ctx.credentialId : owner || row.principal === ctx.principal;
+  };
+
+  if (!id) {
+    var status = queryOf(e)["status"];
+    var list = approvalRows().filter(function (row) {
+      return sees(row) && (status === undefined || status === "" || row.status === status);
+    });
+    return e.json(200, {
+      a2app: true,
+      approvals: list.map(function (row) {
+        return core.approvalWire(row, approvalUrl(e, row.id));
+      }),
+    });
+  }
+
+  var held = kvGet("approval", id);
+  var row = held ? held.value : null;
+  if (!row || !sees(row)) return send(e, err(404, core.ERROR_CODES.APPROVAL_NOT_FOUND, 'No approval request "' + id + '".'));
+  if (method === "GET") return e.json(200, { a2app: true, approval: core.approvalWire(row, approvalUrl(e, row.id)) });
+  if (agent) {
+    return send(e, err(403, "not_a_person", "A person decides an approval request, on the app's account page. An agent's credential cannot.", { url: approvalUrl(e, row.id) }));
+  }
+  if (row.status !== "pending") {
+    return send(e, err(409, core.ERROR_CODES.APPROVAL_DECIDED, "This request was decided already: " + row.status + ".", { approval: core.approvalWire(row, approvalUrl(e, row.id)) }));
+  }
+  var body = bodyOf(e);
+  if (typeof body.approve !== "boolean") return send(e, err(400, "usage", 'Decide with {"approve": true} or {"approve": false}.'));
+  row.decidedAt = nowIso();
+  row.decidedBy = ctx.principal === "owner" ? "the owner" : ctx.principal;
+  var finish = function (next) {
+    saveApproval(next);
+    return e.json(200, { a2app: true, approval: core.approvalWire(next, approvalUrl(e, next.id)) });
+  };
+  if (body.approve === false) {
+    row.status = "declined";
+    writeAudit(ctx, "approval:" + row.operation, row.id, "rejected", core.ERROR_CODES.APPROVAL_DECLINED);
+    return finish(row);
+  }
+  if (!grantById(d, row.credentialId)) {
+    row.status = "failed";
+    row.error = { status: 401, code: "credential_revoked", message: "The agent's credential ended before the approval: nothing ran. The agent can ask again." };
+    return finish(row);
+  }
+  if (d.localToken === "") {
+    row.status = "failed";
+    row.error = { status: 503, code: "owner_unavailable", message: "The app has no local credential to run an approved call with." };
+    return finish(row);
+  }
+  row.status = "running";
+  saveApproval(row);
+  var answer = null;
+  try {
+    answer = $http.send({
+      url: "http://" + hostOf(e) + "/api/ops/" + encodeURIComponent(row.operation),
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-A2App-Token": d.localToken, "X-A2App-Run-Approved": row.id },
+      body: JSON.stringify(row.args || {}),
+      timeout: 120,
+    });
+  } catch (thrown) {
+    answer = { statusCode: 500, json: { code: "operation_failed", message: "The approved call could not be run: " + String((thrown && thrown.message) || thrown) } };
+  }
+  var json = answer && answer.json && typeof answer.json === "object" ? answer.json : {};
+  var code = Number(answer && answer.statusCode) || 500;
+  writeAudit(ctx, "approval:" + row.operation, row.id, code < 300 ? "ok" : "rejected");
+  if (code < 300) {
+    row.status = "done";
+    row.result = json.results !== undefined ? json.results : json.result === undefined ? null : json.result;
+  } else {
+    row.status = "failed";
+    var extra = {};
+    for (var k in json) if (["a2app", "ok", "code", "message"].indexOf(k) < 0) extra[k] = json[k];
+    row.error = { status: code, code: String(json.code || "operation_failed"), message: String(json.message || '"' + row.operation + '" failed.'), extra: extra };
+  }
+  return finish(row);
 }
 
 function opsChain(e, d, op) {
@@ -1337,6 +1924,98 @@ function mirrorArgsToQuery(e, args) {
  * its error body becomes the refusal. A non-JSON answer (a file download) is
  * passed through as the handler wrote it.
  */
+/**
+ * One call of an operation's work, with what it answered captured: returned,
+ * written with `ev.json`, written as something else (a file), or thrown. In a
+ * batch a written non-JSON answer is refused, not sent: the batch answers once.
+ */
+function captureRun(ev, fn, args, ctx, batch) {
+  var captured = null;
+  var passthrough = false;
+  var shim = Object.create(ev);
+  shim.json = function (status, body) {
+    captured = { status: status, body: body };
+    return null;
+  };
+  var writers = ["string", "html", "blob", "noContent", "redirect", "stream", "file", "fileFS", "xml"];
+  for (var w = 0; w < writers.length; w++) {
+    (function (m) {
+      var real = null;
+      try {
+        real = ev[m];
+      } catch (_e) {
+        real = null;
+      }
+      if (typeof real !== "function") return;
+      shim[m] = function () {
+        passthrough = true;
+        return batch ? null : real.apply(ev, arguments);
+      };
+    })(writers[w]);
+  }
+  try {
+    var returned = fn(shim, args, ctx);
+    if (passthrough) return { passthrough: true, returned: returned };
+    if (captured === null) captured = { status: 200, body: returned === undefined ? null : returned };
+    return { captured: captured };
+  } catch (thrown) {
+    return { thrown: thrown };
+  }
+}
+
+/** The request as one item of a batch sees it: the item's arguments are its
+ *  body and its query, everything else is the request's own. */
+function itemEvent(e, args) {
+  var info = null;
+  try {
+    info = e.requestInfo();
+  } catch (_e) {
+    info = null;
+  }
+  var query = {};
+  for (var k in args) {
+    if (!Object.prototype.hasOwnProperty.call(args, k)) continue;
+    var v = args[k];
+    if (v !== null && v !== undefined && typeof v !== "object") query[k] = String(v);
+  }
+  var fake = {
+    auth: info ? info.auth : null,
+    headers: info ? info.headers : {},
+    method: info ? info.method : "POST",
+    context: info ? info.context : "",
+    body: args,
+    query: query,
+  };
+  var ev = Object.create(e);
+  ev.requestInfo = function () {
+    return fake;
+  };
+  return ev;
+}
+
+/** A captured answer as the protocol's: `{ ok: true, result }` or the refusal. */
+function settle(name, outcome) {
+  if (outcome.thrown !== undefined) {
+    var thrown = outcome.thrown;
+    var status = statusOfError(thrown);
+    var data = thrown && thrown.extra !== undefined ? thrown.extra : undefined;
+    var message = String((thrown && thrown.message) || thrown);
+    var code = status >= 500 ? "operation_failed" : data && typeof data.code === "string" ? data.code : codeForStatus(status);
+    if (status >= 500) console.error("[a2app] operation " + name + " failed: " + message);
+    var out = { a2app: true, ok: false, code: code, message: status >= 500 ? 'Operation "' + name + '" failed: ' + message : message, operation: name };
+    if (data !== undefined) out.data = data;
+    return { ok: false, status: status, body: out };
+  }
+  var st = Number(outcome.captured.status) || 200;
+  if (st >= 200 && st < 300) return { ok: true, result: outcome.captured.body === undefined ? null : outcome.captured.body };
+  var b = outcome.captured.body && typeof outcome.captured.body === "object" ? outcome.captured.body : {};
+  var refusal = typeof b.code === "string" ? b.code : b.data && typeof b.data.code === "string" ? b.data.code : codeForStatus(st);
+  var msg = typeof b.message === "string" ? b.message : typeof b.error === "string" ? b.error : 'Operation "' + name + '" was refused.';
+  var body = { a2app: true, ok: false, code: refusal, message: msg, operation: name };
+  if (b.data !== undefined) body.data = b.data;
+  return { ok: false, status: st, body: body };
+}
+
 function op(e, name, fn) {
   var state = null;
   try {
@@ -1354,67 +2033,46 @@ function op(e, name, fn) {
     state = pre.state;
   }
 
-  var captured = null;
-  var passthrough = false;
-  var shim = Object.create(e);
-  shim.json = function (status, body) {
-    captured = { status: status, body: body };
-    return null;
-  };
-  var writers = ["string", "html", "blob", "noContent", "redirect", "stream", "file", "fileFS", "xml"];
-  for (var w = 0; w < writers.length; w++) {
-    (function (m) {
-      var real = null;
-      try {
-        real = e[m];
-      } catch (_e) {
-        real = null;
+  if (state.batch) {
+    var results = [];
+    for (var bi = 0; bi < state.calls.length; bi++) {
+      var outcome = captureRun(itemEvent(e, state.calls[bi]), fn, state.calls[bi], state.ctx, true);
+      if (outcome.passthrough) {
+        outcome = { thrown: { status: 400, message: 'Item ' + bi + ': "' + name + '" answers with a file, so it runs one call at a time.' } };
       }
-      if (typeof real !== "function") return;
-      shim[m] = function () {
-        passthrough = true;
-        return real.apply(e, arguments);
-      };
-    })(writers[w]);
-  }
-
-  mirrorArgsToQuery(e, state.args);
-
-  var returned;
-  try {
-    returned = fn(shim, state.args, state.ctx);
-  } catch (thrown) {
-    var status = statusOfError(thrown);
-    var data = thrown && thrown.extra !== undefined ? thrown.extra : undefined;
-    var message = String((thrown && thrown.message) || thrown);
-    var code = status >= 500 ? "operation_failed" : data && typeof data.code === "string" ? data.code : codeForStatus(status);
-    writeAudit(state.ctx, "op:" + name, null, "rejected", code);
-    if (status >= 500) console.error("[a2app] operation " + name + " failed: " + message);
-    var extra = { operation: name };
-    if (data !== undefined) extra.data = data;
-    return send(e, err(status, code, status >= 500 ? 'Operation "' + name + '" failed: ' + message : message, extra));
-  }
-  if (passthrough) {
-    if (!state.readOnly) markDataChanged();
-    writeAudit(state.ctx, "op:" + name, null, "ok");
-    return returned;
-  }
-  if (captured === null) captured = { status: 200, body: returned === undefined ? null : returned };
-
-  var st = Number(captured.status) || 200;
-  if (st >= 200 && st < 300) {
+      var settled = settle(name, outcome);
+      if (!settled.ok) {
+        if (results.length > 0 && !state.readOnly) markDataChanged();
+        writeAudit(state.ctx, "op:" + name, null, "rejected", settled.body.code);
+        settled.body.message = "Item " + bi + ": " + settled.body.message;
+        settled.body.item = bi;
+        settled.body.results = results;
+        return e.json(settled.status, settled.body);
+      }
+      results.push(settled.result);
+    }
     if (state.idemKey) kvPut("idem", "op:" + name + "|" + state.idemKey, { recordId: name }, IDEMPOTENCY_TTL_MS);
     if (!state.readOnly) markDataChanged();
     writeAudit(state.ctx, "op:" + name, null, "ok");
-    return e.json(200, { a2app: true, ok: true, operation: name, result: captured.body === undefined ? null : captured.body });
+    return e.json(200, { a2app: true, ok: true, operation: name, results: results });
   }
-  var b = captured.body && typeof captured.body === "object" ? captured.body : {};
-  var refusal = typeof b.code === "string" ? b.code : b.data && typeof b.data.code === "string" ? b.data.code : codeForStatus(st);
-  var msg = typeof b.message === "string" ? b.message : typeof b.error === "string" ? b.error : 'Operation "' + name + '" was refused.';
-  var out = { a2app: true, ok: false, code: refusal, message: msg, operation: name };
-  if (b.data !== undefined) out.data = b.data;
-  writeAudit(state.ctx, "op:" + name, null, "rejected", refusal);
-  return e.json(st, out);
+
+  mirrorArgsToQuery(e, state.args);
+  var single = captureRun(e, fn, state.args, state.ctx, false);
+  if (single.passthrough) {
+    if (!state.readOnly) markDataChanged();
+    writeAudit(state.ctx, "op:" + name, null, "ok");
+    return single.returned;
+  }
+  var one = settle(name, single);
+  if (!one.ok) {
+    writeAudit(state.ctx, "op:" + name, null, "rejected", one.body.code);
+    return e.json(one.status, one.body);
+  }
+  if (state.idemKey) kvPut("idem", "op:" + name + "|" + state.idemKey, { recordId: name }, IDEMPOTENCY_TTL_MS);
+  if (!state.readOnly) markDataChanged();
+  writeAudit(state.ctx, "op:" + name, null, "ok");
+  return e.json(200, { a2app: true, ok: true, operation: name, result: one.result });
 }
 
 /** The catch-all `POST /api/ops/{name}`: an app route that is more specific wins. */
@@ -1455,6 +2113,7 @@ function describe(e, segments) {
     return e.json(200, core.buildFind(deps, String(q["find"]), access));
   }
   if (segments.length === 0) return e.json(200, core.buildRoot(deps, access, { all: all }));
+  if (segments.length === 1 && segments[0] === core.MANUAL_PATH) return e.json(200, core.buildManual(deps, { all: all }));
 
   var moduleName = segments[0];
   var entityName = segments[1];
@@ -1476,7 +2135,14 @@ function describe(e, segments) {
 
   var defs = binding.entities();
   var def = defs[entityName];
-  if (!def) return send(e, err(404, "unknown_entity", 'No such entity "' + entityName + '".'));
+  // Not an entity here: an operation of this module opens as its own level.
+  if ((!def || def.module !== moduleName) && recordId === undefined) {
+    for (var oi = 0; oi < d.operations.length; oi++) {
+      var o = d.operations[oi];
+      if (o.name === entityName && o.module === moduleName) return e.json(200, core.buildOperation(deps, moduleName, o, access));
+    }
+  }
+  if (!def) return send(e, err(404, "unknown_entity", 'No entity or operation "' + entityName + '" in module "' + moduleName + '".'));
   if (def.module !== moduleName) {
     return send(e, err(404, "unknown_entity", 'Entity "' + entityName + '" is in module "' + def.module + '", not "' + moduleName + '".'));
   }
@@ -1545,7 +2211,11 @@ function readableRecord(e, d, entity, id) {
   } catch (_e) {
     return null;
   }
-  if (!isView(e) && !grantByToken(d, presentedToken(e))) {
+  var grant = grantByToken(d, presentedToken(e));
+  // The owner's credential reads as the operator; anyone else (a signed-in
+  // person, an agent acting for one, a visitor's agent) only what the
+  // collection lets them.
+  if (!isView(e) && !(grant && grant.principal === "owner")) {
     try {
       var rule = rec.collection().viewRule;
       var isSuper = e.auth && e.auth.isSuperuser();
@@ -1572,6 +2242,13 @@ function whoami(e) {
   var grant = grantByToken(d, presentedToken(e));
   var scopes = grant ? expandScopes(grant, binding, d) : reachAsScopes(accessFor(e, d, binding), binding, d);
   scopes.sort();
+  // Everything the app declares is written `*`: one line, read by an agent that
+  // only needs to know it has it all. A narrower reach is listed in full.
+  var every = expandScopes({ scopes: ["*"], principal: "owner" }, binding, d);
+  var whole = every.every(function (s) {
+    return scopes.indexOf(s) >= 0;
+  });
+  if (whole) scopes = ["*"];
   return e.json(200, {
     a2app: true,
     credentialId: authz.ctx.credentialId,
@@ -1606,11 +2283,22 @@ function context(e) {
   var d = decl();
   var authz = authorize(e, d, makeBinding(d), { scope: null, isWrite: false });
   if (authz.reply) return send(e, authz.reply);
-  var c = $app.store().get("a2app.context") || { view: null, selected: [] };
+  var ownerOnly = ownerQueueRefusal(e, d);
+  if (ownerOnly) return send(e, ownerOnly);
+  var c =$app.store().get("a2app.context") || { view: null, selected: [] };
   return e.json(200, { a2app: true, view: c.view === undefined ? null : c.view, selected: Array.isArray(c.selected) ? Array.from(c.selected) : [] });
 }
 
 /* ============================================================ tasks / events */
+
+/** The app's request queue, its event feed and what the owner's View is
+ *  looking at belong to the owner's agent. An agent acting for a person gets
+ *  the person's data and operations, not those. */
+function ownerQueueRefusal(e, d) {
+  var grant = grantByToken(d, presentedToken(e));
+  if (!grant || grant.principal === "owner") return null;
+  return err(403, C().ERROR_CODES.INSUFFICIENT_SCOPE, "The app's agent queue, events and view context are for its owner's agent; an agent acting for a person uses the app's data and operations.");
+}
 
 function taskOf(r, appId) {
   function js(name, fallback) {
@@ -1704,6 +2392,8 @@ function tasks(e) {
   var method = methodOf(e);
   var authz = authorize(e, d, binding, { scope: null, isWrite: method !== "GET" });
   if (authz.reply) return send(e, authz.reply);
+  var ownerOnly = ownerQueueRefusal(e, d);
+  if (ownerOnly) return send(e, ownerOnly);
   var ctx = authz.ctx;
   sweep($app);
 
@@ -1836,6 +2526,8 @@ function events(e) {
   if (limited) return send(e, limited);
   var authz = authorize(e, d, makeBinding(d), { scope: null, isWrite: false });
   if (authz.reply) return send(e, authz.reply);
+  var ownerOnly = ownerQueueRefusal(e, d);
+  if (ownerOnly) return send(e, ownerOnly);
   var since = Number(queryOf(e)["since"] || 0) || 0;
   var rows = [];
   try {
@@ -2023,6 +2715,7 @@ module.exports = {
   trigger: trigger,
   op: op,
   opFallback: opFallback,
+  approvals: approvals,
   afterWrite: afterWrite,
   deleteHook: deleteHook,
   bootstrap: bootstrap,
@@ -2030,5 +2723,28 @@ module.exports = {
   noteChange: noteChange,
   putGrant: putGrant,
   ensureState: ensureState,
-  decl: decl,
+  decl: decl, // shared and read-only: see decl()
+  ACCOUNT_URL: ACCOUNT_URL,
+  // For `_a2app_agents.js` (agent sign-in), which shares this file's request
+  // helpers, key/value state and credential lookup. Not an app-facing API.
+  internals: {
+    err: err,
+    send: send,
+    headerOf: headerOf,
+    hostOf: hostOf,
+    methodOf: methodOf,
+    bodyOf: bodyOf,
+    isView: isView,
+    isForeignOrigin: isForeignOrigin,
+    presentedToken: presentedToken,
+    grantByToken: grantByToken,
+    isAccountGrant: isAccountGrant,
+    expandScopes: expandScopes,
+    makeBinding: makeBinding,
+    kvGet: kvGet,
+    kvPut: kvPut,
+    kvDelete: kvDelete,
+    nowIso: nowIso,
+    C_KV: C_KV,
+  },
 };
