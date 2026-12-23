@@ -44,7 +44,7 @@ Every task cites what it implements. These features already exist in the publish
 - [x] T-39 (F-SET-9): weekly maintenance windows in the browser's time zone (`WindowsPanel`, `windows.*`).
 - [x] T-40 (F-SET-10, F-SET-11): detection rules and checks with run now, enable and disable, and 24-hour history (`pages/Rules.tsx`, `pages/Sources.tsx`, `rules.configure`, `sources.*`).
 - [x] T-41 (F-SET-12, F-AGT-9): the hash-chained audit log with the 30-day view, actor filter, Verify chain and JSON Lines download, plus `scripts/verify-audit-export.cjs` (`lib/core/auditchain.js`, `audit.*`).
-- [x] T-42 (F-AGT-1, F-AGT-3, F-AGT-8): the 122 operations in `operations.json`, served to agents by `a2app_routes.pb.js` through the same handlers the View calls. The agent gets analyst rights with human-only and sensor-only refusals, and destructive operations go through the adapter's approval.
+- [x] T-42 (F-AGT-1, F-AGT-3, F-AGT-8): the 122 operations in `operations.json`, served to agents by `operations.js` through the same handlers the View calls. The agent gets analyst rights with human-only and sensor-only refusals, and destructive operations go through the adapter's approval.
 - [x] T-43 (F-AGT-2, F-AGT-6): the `help_requested` trigger from `help.ask`, re-rung every 5 minutes for a day, with its playbook (`lib/services/agentbell.js`).
 - [x] T-44 (F-AGT-4, F-AGT-5, F-AGT-6): the `triage_queue_ready`, `daily_digest` and `source_unhealthy` triggers with their playbooks, and triage re-rung every 6 hours (`incidents.untriaged`, `incidents.context`, `incidents.triage`).
 - [x] T-45 (F-AGT-7): `commands.prepare`, only while the terminal is on at the server: shown verbatim, run by the monitor after an admin confirms, output masked.

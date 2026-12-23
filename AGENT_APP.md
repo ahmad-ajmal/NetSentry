@@ -488,7 +488,7 @@ the source degraded/failing and back off. No mock data anywhere.
 
 ### Known gaps / notes
 
-- Kit auto-cancellation bugs are worked around in `frontend/src/app/lib/me.tsx`
+- Kit auto-cancellation bugs are worked around in `ui/src/app/lib/me.tsx`
   (no `useAuth()` in app code) and `App.tsx` (`autoCancellation(false)`).
 - The gate's egress/action scans do not recurse into `pb_hooks/lib/`, hence the
   top-level `external_hosts.js` and `craftbot_actions.js`.
@@ -508,8 +508,8 @@ Offline audit check: `node scripts/verify-audit-export.cjs <export.jsonl> [--che
 
 ### Ownership map
 
-- **System-owned (hash-locked, from the `blueprint-pocketbase-kit` toolkit — never edit):** `manifest.json`, `pb-serve.mjs`, `pb-fetch.mjs`, `pb-check.mjs`, `pb-build.mjs`, `pb/pb_hooks/_a2app.pb.js`, `pb/pb_hooks/_a2app_impl.js`, `pb/pb_hooks/_a2app_rules.js`, `pb/pb_hooks/_compat_lib.js`, `pb/pb_hooks/_compat_rules.js`, `pb/pb_hooks/_compat_system.js`, `pb/pb_hooks/_system.pb.js`, `pb/pb_hooks/_triggers.pb.js`, `pb/pb_hooks/_triggers_lib.js`, `pb/pb_hooks/_craftbot_bridge.js`.
-- **Agent-owned:** `operations.json`, `events.json`, `AGENT_APP.md`, `reference/`, `pb/pb_hooks/a2app_routes.pb.js` (regenerate with `tools/agent-app-migrate` rather than hand-edit), every other file under `pb/pb_hooks/` and `pb/pb_migrations/`, and `frontend/`.
+- **System-owned (from Agent-App's `blueprint-pocketbase-react`; never edit):** the files `.a2app/system-hashes.json` lists. In `manifest.json` the name, version and modules are the app's.
+- **Agent-owned:** everything else. `pb/pb_hooks/operations.js` names what runs each operation in `operations.json`, `events.json` declares what the app asks its agent for, and `ui/` is the View's source, built into `pb/pb_public/`. `reference/blueprint.md` explains the stack.
 
 ## Build history
 
@@ -616,7 +616,7 @@ and explains every finding with fix steps. Increment 1 = plan phases P0 + P1.
 ### Status — Increment 9 (UX redesign, docs/UX-PLAN.md)
 
 - [x] Five places (Home, Issues, Protected, Activity, Settings) + legacy hash redirects (F-UX-1)
-- [x] Plain vocabulary in `frontend/src/app/lib/words.ts`; rule/playbook/audit texts reworded (F-UX-2)
+- [x] Plain vocabulary in `ui/src/app/lib/words.ts`; rule/playbook/audit texts reworded (F-UX-2)
 - [x] Home to-do queue, score meaning, being handled, protected + coverage (F-UX-3)
 - [x] Setup guide with live "Connected ✓" and real sensor path (`sensors.install-info`) (F-UX-4)
 - [x] Issues/Cases/Fixes tabs; issue view order; fix progress steps; risk words (F-UX-5, F-UX-6)
@@ -627,7 +627,7 @@ and explains every finding with fix steps. Increment 1 = plan phases P0 + P1.
 
 ### Status — Increment 10 (Simple / Detailed views)
 
-- [x] Simple/Detailed switch per person (`frontend/src/app/lib/view.tsx`) (F-LV-1)
+- [x] Simple/Detailed switch per person (`ui/src/app/lib/view.tsx`) (F-LV-1)
 - [x] Plain-language layer for all 42 checks (`pb/pb_hooks/lib/rules/plain.js`), `findings.plain_title` (migration 8), backfill on the minute tick (F-LV-2)
 - [x] Simple view: plain titles, urgency words, plain steps, simple lists, fewer places (F-LV-3, F-LV-4)
 - [x] Detailed view: everything technical (F-LV-5)
@@ -979,7 +979,7 @@ Approved 2026-10-01: "yes to all" (V4-D1…D10). NetSentry looks after **the ser
 
 Approved 2026-10-02 from the mockup; Ahmad chose **NetSentry forces Slate** and **realtime in the same pass**.
 
-- **Look**: `frontend/src/app/theme.css` sets the kit colour tokens (light + dark, `!important`); kit files untouched.
+- **Look**: `ui/src/app/theme.css` sets the kit colour tokens (light + dark, `!important`); kit files untouched.
   `ProblemCard` used `text-white` on the accent → `--agent-app-accent-contrast`.
 - **Home** (`pages/ServerHome.tsx`): status card with live graphs, Needs-you tiles, apps beside Recent activity
   (`changes.list` + `changes` of kind `container.health`), Ask the agent. No timer: reloads on findings,

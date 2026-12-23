@@ -6,7 +6,7 @@
 
 /** Email the CraftBot account owner (no recipient = the user). */
 function emailOwner(subject, body) {
-  const bridge = require(`${__hooks}/_craftbot_bridge.js`);
+  const bridge = require(`${__hooks}/craftbot.js`);
   return bridge.callAction('send_gmail', { subject, body }, { confirmIrreversible: true });
 }
 

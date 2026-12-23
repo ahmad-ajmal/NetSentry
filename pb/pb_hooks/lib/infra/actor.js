@@ -1,12 +1,13 @@
 /**
- * INFRA — who is calling. A signed-in user, the agent (which operates the app
- * with the machine superuser credential through the A2App surface), a
- * registered sensor, or the scheduler.
+ * INFRA — who is calling. A signed-in user, the agent (which calls with a
+ * credential, whoever it acts for), a registered sensor, or the scheduler.
  */
 
 const SYSTEM = { type: 'system', id: '', label: 'system', role: '' };
 
 function resolveActor(e) {
+  const who = require(`${__hooks}/_a2app_impl.js`).caller(e);
+  if (who !== null && who.agent) return { type: 'agent', id: '', label: 'agent', role: '' };
   let auth = null;
   try {
     auth = e.auth;

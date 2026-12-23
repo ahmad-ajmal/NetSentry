@@ -1,10 +1,9 @@
 /**
  * App→agent trigger plane, frontend side (spec TRIGGERS-PLAN).
  *
- * `fireAgentTrigger` inserts a row into the `agent_requests` queue — the
- * in-app guard validates it against triggers.json (declared name, param
- * types, cooldown, hourly cap) — and `useAgentRequest` follows that row so
- * the UI can render "agent working… → done: <result>".
+ * `fireAgentTrigger` creates an `agent_requests` record. The server checks it
+ * against events.json (declared name, params, how often) and queues the work for
+ * an agent, and `useAgentRequest` follows that record so the UI can render "agent working… → done: <result>".
  *
  * Degrades gracefully by design: with no agent attached the row simply stays
  * `pending` — render that honestly ("no agent connected yet"), never spin
@@ -44,20 +43,18 @@ export async function fireAgentTrigger(
       pb.collection('agent_requests').create<AgentRequestRecord>({
         trigger,
         params,
-        status: 'pending',
-        fired_by: 'ui',
       }),
     );
     return { ok: true, requestId: record.id };
   } catch (err) {
     const raw = err as {
       status?: number;
-      response?: { code?: string; message?: string };
+      response?: { message?: string };
       message?: string;
     };
     return {
       ok: false,
-      code: raw.response?.code ?? String(raw.status ?? 'error'),
+      code: raw.status === 429 ? 'cooldown' : String(raw.status ?? 'error'),
       message: raw.response?.message ?? raw.message ?? 'fire failed',
     };
   }

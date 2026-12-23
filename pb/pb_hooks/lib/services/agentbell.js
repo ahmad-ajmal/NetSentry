@@ -9,7 +9,7 @@
 const RERING_MS = 6 * 3600000;
 
 function ring(app, name, params) {
-  const r = require(`${__hooks}/_triggers_lib.js`).fire(app, name, params || {}, 'hook');
+  const r = require(`${__hooks}/agent_requests.js`).fire(app, name, params || {}, 'hook');
   if (r.ok) app.store().set('netsentry-rang-' + name, String(Date.now()));
   else if (r.code !== 'cooldown') console.log(`[netsentry] trigger ${name} not fired: ${r.code} ${r.message || ''}`);
   return r;
